@@ -1,24 +1,46 @@
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { GlassCard, WizardHeader } from "@/components/ui/glass-card";
-import { ArrowRight, ArrowLeft, Plus, Trash2, AlertTriangle } from "lucide-react";
+import { ArrowRight, ArrowLeft, Plus, Trash2, AlertTriangle, Sparkles, RefreshCw } from "lucide-react";
 import { TestCase } from "@/lib/generator";
 import { motion } from "framer-motion";
 import { NumberStepper } from "@/components/ui/number-stepper";
 import { hasNameWarning, normalizeName } from "@/lib/name-utils";
-import { useState } from "react";
+import { withApiBase } from "@/lib/queryClient";
+import { generateShortNameAlternatives } from "@shared/test-case-name-generator";
+import { useEffect, useState } from "react";
 
 interface Step2Props {
+  scenarioName: string;
   testCases: TestCase[];
   onUpdate: (testCases: TestCase[]) => void;
   onNext: () => void;
   onBack: () => void;
 }
 
-export default function Step2({ testCases, onUpdate, onNext, onBack }: Step2Props) {
+export default function Step2({ scenarioName, testCases, onUpdate, onNext, onBack }: Step2Props) {
   const [touchedNames, setTouchedNames] = useState<Record<string, boolean>>({});
   const [focusedNames, setFocusedNames] = useState<Record<string, boolean>>({});
+  const [suggestionIndex, setSuggestionIndex] = useState<Record<string, number>>({});
+  const [suggestionMap, setSuggestionMap] = useState<Record<string, string[]>>(() =>
+    Object.fromEntries(
+      testCases.map((tc) => [tc.id, generateShortNameAlternatives(tc.description ?? "", scenarioName)])
+    )
+  );
+  const [suggestionSource, setSuggestionSource] = useState<Record<string, string>>({});
+  const [loadingSuggestions, setLoadingSuggestions] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setSuggestionMap(
+      Object.fromEntries(
+        testCases.map((tc) => [tc.id, generateShortNameAlternatives(tc.description ?? "", scenarioName)])
+      )
+    );
+    setSuggestionIndex({});
+    setSuggestionSource({});
+  }, [scenarioName]);
 
   const createTestCaseId = () => {
     if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -36,17 +58,37 @@ export default function Step2({ testCases, onUpdate, onNext, onBack }: Step2Prop
     const newCase: TestCase = {
       id: createTestCaseId(),
       name: `Test_Case_${nextIndex + 1}`,
+      description: "",
       preReqCount: 1,
       preReqs: [{ app: "PowerChart" }],
       testRailLink: ""
     };
     onUpdate([...testCases, newCase]);
+    setSuggestionMap((prev) => ({ ...prev, [newCase.id]: [] }));
   };
 
   const removeTestCase = (index: number) => {
     if (testCases.length <= 1) return;
+    const removedId = testCases[index]?.id;
     const updated = testCases.filter((_, i) => i !== index);
     onUpdate(updated);
+    if (removedId) {
+      setSuggestionMap((prev) => {
+        const next = { ...prev };
+        delete next[removedId];
+        return next;
+      });
+      setSuggestionIndex((prev) => {
+        const next = { ...prev };
+        delete next[removedId];
+        return next;
+      });
+      setSuggestionSource((prev) => {
+        const next = { ...prev };
+        delete next[removedId];
+        return next;
+      });
+    }
   };
   
   const updateTestCase = (index: number, field: keyof TestCase, value: any) => {
@@ -72,12 +114,118 @@ export default function Step2({ testCases, onUpdate, onNext, onBack }: Step2Prop
     onUpdate(newTestCases);
   };
 
+  const updateDescription = (index: number, value: string) => {
+    const tc = testCases[index];
+    updateTestCase(index, "description", value);
+    const ruleSuggestions = generateShortNameAlternatives(value, scenarioName);
+    setSuggestionMap((prev) => ({
+      ...prev,
+      [tc.id]: ruleSuggestions
+    }));
+    setSuggestionIndex((prev) => ({
+      ...prev,
+      [tc.id]: 0
+    }));
+    setSuggestionSource((prev) => ({
+      ...prev,
+      [tc.id]: "rules"
+    }));
+  };
+
+  const loadHybridSuggestions = async (index: number) => {
+    const tc = testCases[index];
+    const description = tc.description?.trim() ?? "";
+    if (!description) return { suggestions: [] as string[], source: "rules" };
+
+    setLoadingSuggestions((prev) => ({
+      ...prev,
+      [tc.id]: true
+    }));
+
+    try {
+      const response = await fetch(withApiBase("/api/test-case-name/suggest"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        credentials: "include",
+        body: JSON.stringify({
+          scenarioName,
+          description
+        })
+      });
+
+      if (!response.ok) {
+        throw new Error(`Failed to load suggestions: ${response.status}`);
+      }
+
+      const payload = await response.json() as { suggestions?: string[]; source?: string };
+      const suggestions = Array.isArray(payload.suggestions) ? payload.suggestions : [];
+      const source = payload.source || "rules";
+
+      setSuggestionMap((prev) => ({
+        ...prev,
+        [tc.id]: suggestions
+      }));
+      setSuggestionIndex((prev) => ({
+        ...prev,
+        [tc.id]: 0
+      }));
+      setSuggestionSource((prev) => ({
+        ...prev,
+        [tc.id]: source
+      }));
+
+      return { suggestions, source };
+    } catch (error) {
+      console.error(error);
+      const fallbackSuggestions = generateShortNameAlternatives(description, scenarioName);
+      setSuggestionMap((prev) => ({
+        ...prev,
+        [tc.id]: fallbackSuggestions
+      }));
+      setSuggestionSource((prev) => ({
+        ...prev,
+        [tc.id]: "rules"
+      }));
+      return { suggestions: fallbackSuggestions, source: "rules" };
+    } finally {
+      setLoadingSuggestions((prev) => ({
+        ...prev,
+        [tc.id]: false
+      }));
+    }
+  };
+
+  const applySuggestion = async (index: number, direction: "current" | "next") => {
+    const tc = testCases[index];
+    let suggestions = suggestionMap[tc.id] ?? [];
+    if (!suggestions.length || direction === "current" || (direction === "next" && suggestions.length < 2)) {
+      const result = await loadHybridSuggestions(index);
+      suggestions = result.suggestions;
+    }
+    if (!suggestions.length) return;
+
+    const currentIndex = suggestionIndex[tc.id] ?? 0;
+    const nextIndex = direction === "next" ? (currentIndex + 1) % suggestions.length : currentIndex;
+
+    setSuggestionIndex((prev) => ({
+      ...prev,
+      [tc.id]: nextIndex
+    }));
+    updateTestCase(index, "name", suggestions[nextIndex]);
+    setTouchedNames((prev) => ({
+      ...prev,
+      [tc.id]: true
+    }));
+  };
+
   return (
     <GlassCard className="w-full max-w-6xl">
       <WizardHeader 
         step={2} 
         title="Define Test Cases" 
-        subtitle="Name each test case and specify pre-requisites" 
+        subtitle="Add an optional long description and generate a short offline name" 
       />
 
       <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
@@ -109,6 +257,10 @@ export default function Step2({ testCases, onUpdate, onNext, onBack }: Step2Prop
           const isTouched = Boolean(touchedNames[tc.id]);
           const isFocused = Boolean(focusedNames[tc.id]);
           const showWarning = isTouched && hasWarning && !isFocused;
+          const generatedSuggestions = suggestionMap[tc.id] ?? [];
+          const currentSuggestion = generatedSuggestions[suggestionIndex[tc.id] ?? 0] ?? "";
+          const sourceLabel = suggestionSource[tc.id] === "hybrid" ? "Local model" : "Rules only";
+          const isLoadingSuggestion = Boolean(loadingSuggestions[tc.id]);
 
           return (
             <motion.div 
@@ -124,6 +276,44 @@ export default function Step2({ testCases, onUpdate, onNext, onBack }: Step2Prop
                 </div>
 
                 <div className="min-w-0 space-y-2">
+                  <div className="space-y-1">
+                    <Label className="text-xs text-muted-foreground uppercase tracking-wider">Description (optional)</Label>
+                    <Textarea
+                      value={tc.description ?? ""}
+                      onChange={(e) => updateDescription(index, e.target.value)}
+                      placeholder="Paste the full test case description to generate a short name"
+                      className="min-h-24 resize-y bg-black/20 border-white/10"
+                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void applySuggestion(index, "current")}
+                        disabled={isLoadingSuggestion || !(tc.description ?? "").trim()}
+                        className="border-cyan-500/30 bg-cyan-500/10 text-cyan-100 hover:bg-cyan-500/20"
+                      >
+                        <Sparkles className="mr-2 h-4 w-4" />
+                        {isLoadingSuggestion ? "Loading..." : "Suggest Name"}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void applySuggestion(index, "next")}
+                        disabled={isLoadingSuggestion || !(tc.description ?? "").trim()}
+                        className="border-white/10 hover:bg-white/5"
+                      >
+                        <RefreshCw className="mr-2 h-4 w-4" />
+                        Generate New
+                      </Button>
+                      {currentSuggestion && (
+                        <span className="text-xs text-cyan-100/90 font-mono">
+                          Suggested: {currentSuggestion} ({sourceLabel})
+                        </span>
+                      )}
+                    </div>
+                  </div>
                   <Label className="text-xs text-muted-foreground uppercase tracking-wider">Test Case Name</Label>
                   <div className="relative">
                     <Input

@@ -1,0 +1,34 @@
+services:
+  - type: web
+    name: mechtech-accelerators
+    runtime: node
+    plan: free
+    branch: main
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: mechtech-accelerators-db
+          property: connectionString
+      - key: CERNER_API_USERNAME
+        sync: false
+      - key: CERNER_API_PASSWORD
+        sync: false
+      - key: CERNER_CERT_DBA_USERNAME
+        sync: false
+      - key: CERNER_CERT_DBA_PASSWORD
+        sync: false
+      - key: CERNER_CERT_NP_USERNAME
+        sync: false
+      - key: CERNER_CERT_NP_PASSWORD
+        sync: false
+
+databases:
+  - name: mechtech-accelerators-db
+    plan: free

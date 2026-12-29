@@ -4,6 +4,7 @@ import { saveFile } from './file-utils';
 export interface TestCase {
   id: string;
   name: string;
+  description?: string;
   preReqCount: number;
   preReqs: { app: string; custom?: string; username?: string }[];
   testRailLink?: string;
@@ -20,6 +21,7 @@ export interface ScenarioData {
 
 type NormalizedTestCase = TestCase & {
   name: string;
+  description?: string;
   preReqs: { app: string; custom?: string; username?: string }[];
   testRailLink?: string;
 };
@@ -43,6 +45,7 @@ const normalizeTestCases = (testCases: TestCase[]): NormalizedTestCase[] =>
     return {
       ...tc,
       name,
+      description: tc.description?.trim() || "",
       preReqCount: count,
       preReqs: normalizedReqs,
       testRailLink
