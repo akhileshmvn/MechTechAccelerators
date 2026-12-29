@@ -5,6 +5,10 @@ import path from "path";
 import { and, eq, sql } from "drizzle-orm";
 import { getDb } from "./db";
 import { cernerCredentials } from "@shared/schema";
+import {
+  generateShortNameAlternatives,
+  normalizeGeneratedName,
+} from "@shared/test-case-name-generator";
 
 const BASE25_LETTERS = "ABCDEFGHJKLMNOPQRSTUVWXYZ";
 const BASE25_INDEX = Object.fromEntries(
@@ -27,6 +31,102 @@ const inMemorySequence: Record<TrackedEnvironment, string> = {
 };
 let sequenceInitialized = false;
 let dbSequenceInitialized = false;
+const DEFAULT_OLLAMA_MODEL = process.env.OLLAMA_MODEL || "qwen3:4b";
+
+const dedupe = (items: string[]) => Array.from(new Set(items.filter(Boolean)));
+
+const extractNamesFromText = (value: string) =>
+  dedupe(
+    value
+      .split(/[\n,]+/)
+      .map((line) => normalizeGeneratedName(line))
+      .filter((line) => line.length > 0),
+  );
+
+const buildOllamaPrompt = (scenarioName: string, description: string, ruleSuggestions: string[]) => `
+You create short enterprise test case names.
+
+Rules:
+- Return only candidate names, one per line.
+- Use uppercase letters and underscores only.
+- Keep each name short, usually 2 to 4 tokens.
+- Do not explain anything.
+- Prefer domain abbreviations when they help readability.
+- Avoid generic one-word outputs like VERIFY, MONTHLY, CLINICAL, TEST, CHECK.
+
+Scenario name:
+${scenarioName || "N/A"}
+
+Full description:
+${description}
+
+Candidate names:
+${ruleSuggestions.map((name, index) => `${index + 1}. ${name}`).join("\n")}
+
+Use the candidate list as hints, but you may generate better names if needed.
+
+Return the best 4 names, ordered best to worst.
+`.trim();
+
+const requestOllamaSuggestions = async (
+  scenarioName: string,
+  description: string,
+  ruleSuggestions: string[],
+  model = DEFAULT_OLLAMA_MODEL,
+) => {
+  const response = await fetch("http://127.0.0.1:11434/api/generate", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model,
+      prompt: buildOllamaPrompt(scenarioName, description, ruleSuggestions),
+      stream: true,
+      options: {
+        temperature: 0.3,
+        num_predict: 120,
+      },
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Ollama request failed with status ${response.status}`);
+  }
+
+  if (!response.body) {
+    throw new Error("Ollama response body is missing");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let combinedResponse = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+
+      const chunk = JSON.parse(trimmed) as { response?: string };
+      combinedResponse += chunk.response || "";
+    }
+  }
+
+  if (buffer.trim()) {
+    const finalChunk = JSON.parse(buffer.trim()) as { response?: string };
+    combinedResponse += finalChunk.response || "";
+  }
+
+  return extractNamesFromText(combinedResponse);
+};
 
 const isTrackedEnvironment = (value: string): value is TrackedEnvironment =>
   (TRACKED_ENVIRONMENTS as readonly string[]).includes(value);
@@ -184,32 +284,49 @@ export async function registerRoutes(
 
   const seedCredentials = async () => {
     const db = getDb();
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS cerner_credentials (
+        serial_no INTEGER PRIMARY KEY,
+        "user" TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        username TEXT NOT NULL,
+        password TEXT NOT NULL
+      )
+    `);
+
     const existing = await db
       .select({ serialNo: cernerCredentials.serialNo })
       .from(cernerCredentials)
       .limit(1);
     if (existing.length > 0) return;
 
+    const dbaUsername = process.env.CERNER_CERT_DBA_USERNAME;
+    const dbaPassword = process.env.CERNER_CERT_DBA_PASSWORD;
+    const npUsername = process.env.CERNER_CERT_NP_USERNAME;
+    const npPassword = process.env.CERNER_CERT_NP_PASSWORD;
+    if (!dbaUsername || !dbaPassword || !npUsername || !npPassword) {
+      throw new Error(
+        "Cerner credential seed environment variables are not configured.",
+      );
+    }
+
     await db.insert(cernerCredentials).values([
       {
         serialNo: 1,
         user: "DBA",
         environment: "Cert",
-        username: "TestDBA2",
-        password: "Cerner123",
+        username: dbaUsername,
+        password: dbaPassword,
       },
       {
         serialNo: 2,
         user: "NP",
         environment: "Cert",
-        username: "AUTONP1",
-        password: "Cerner1234",
+        username: npUsername,
+        password: npPassword,
       },
     ]);
   };
-
-  const BASIC_USER = "eggplantuser";
-  const BASIC_PASS = "Davita@123";
 
   const parseBasicAuth = (header?: string) => {
     if (!header || !header.startsWith("Basic ")) return null;
@@ -228,9 +345,20 @@ export async function registerRoutes(
     };
   };
 
+  app.get("/api/health", (_req, res) => {
+    return res.status(200).json({ status: "ok" });
+  });
+
   app.get("/api/GetCernerCredentials", async (req, res) => {
+    const basicUser = process.env.CERNER_API_USERNAME;
+    const basicPass = process.env.CERNER_API_PASSWORD;
+    if (!basicUser || !basicPass) {
+      console.error("Cerner API authentication environment variables are missing");
+      return res.status(503).json({ message: "Service is not configured" });
+    }
+
     const auth = parseBasicAuth(req.headers.authorization);
-    if (!auth || auth.user !== BASIC_USER || auth.pass !== BASIC_PASS) {
+    if (!auth || auth.user !== basicUser || auth.pass !== basicPass) {
       res.setHeader("WWW-Authenticate", 'Basic realm="GetCernerCredentials"');
       return res.status(401).json({ message: "Unauthorized" });
     }
@@ -342,6 +470,58 @@ export async function registerRoutes(
     }
 
     return res.status(200).json(inMemorySequence);
+  });
+
+  app.post("/api/test-case-name/suggest", async (req, res) => {
+    const payload = req.body as {
+      scenarioName?: string;
+      description?: string;
+      model?: string;
+    };
+
+    const scenarioName = String(payload?.scenarioName || "").trim();
+    const description = String(payload?.description || "").trim();
+    const model = String(payload?.model || DEFAULT_OLLAMA_MODEL).trim() || DEFAULT_OLLAMA_MODEL;
+
+    if (!description) {
+      return res.status(400).json({ message: "description is required" });
+    }
+
+    const ruleSuggestions = generateShortNameAlternatives(description, scenarioName);
+    if (!ruleSuggestions.length) {
+      return res.status(200).json({
+        source: "rules",
+        model,
+        suggestions: [],
+      });
+    }
+
+    try {
+      const modelSuggestions = await requestOllamaSuggestions(
+        scenarioName,
+        description,
+        ruleSuggestions,
+        model,
+      );
+
+      const suggestions = dedupe([
+        ...modelSuggestions,
+        ...ruleSuggestions,
+      ]).slice(0, 5);
+
+      return res.status(200).json({
+        source: modelSuggestions.length > 0 ? "hybrid" : "rules",
+        model,
+        suggestions,
+      });
+    } catch (error) {
+      console.error("Falling back to rules-only suggestions", error);
+      return res.status(200).json({
+        source: "rules",
+        model,
+        suggestions: ruleSuggestions,
+      });
+    }
   });
 
   return httpServer;

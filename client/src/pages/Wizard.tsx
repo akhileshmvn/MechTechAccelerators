@@ -21,6 +21,7 @@ const createTestCaseId = () => {
 const createTestCase = (index: number): TestCase => ({
   id: createTestCaseId(),
   name: `Test_Case_${index + 1}`,
+  description: "",
   preReqCount: 1,
   preReqs: [{ app: "PowerChart" }],
   testRailLink: ""
@@ -100,6 +101,7 @@ export default function Wizard() {
           {step === 2 && (
             <motion.div key="step2" className="w-full flex justify-center">
               <Step2 
+                scenarioName={scenarioName}
                 testCases={testCases} 
                 onUpdate={setTestCases}
                 onNext={nextStep}
